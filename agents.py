@@ -56,7 +56,8 @@ class NaakoAgent:
 利用可能なスキル（役立つタスクには行末に (スキル: スキル名) を付けること）:
 {self.skills.catalog_text()}
 """
-        plan = self.llm.generate("main", prompt)
+        plan = self.llm.generate("main", prompt, think=True,
+                                 num_predict=2048)
         self.ws.write("plan.txt", plan)
         if reset:
             # 実行の開始で台帳と要点をリセットする（段階の区切り）。
@@ -242,7 +243,8 @@ class NaakoAgent:
 達成: はい、または いいえ
 不足: （未達の場合だけ、何が足りないかを1行で）"""
         try:
-            text = self.llm.generate("main", prompt, temperature=LOW_TEMP)
+            text = self.llm.generate("main", prompt, temperature=LOW_TEMP,
+                              think=True, num_predict=2048)
         except Exception:
             return True, ""
         import re

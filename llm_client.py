@@ -13,7 +13,7 @@ class LLMClient:
         self.ollama_config = settings.OLLAMA_CONFIG
         self.agent_settings = settings.AGENT_SETTINGS
 
-    def _get_ollama_payload(self, model: str, system_prompt: str, user_prompt: str, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None):
+    def _get_ollama_payload(self, model: str, system_prompt: str, user_prompt: str, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None, think: Optional[bool] = None, num_predict: Optional[int] = None):
         """Constructs the payload for Ollama's generate/chat API."""
         # Using the /api/chat endpoint for better conversation management
         chat_messages = [{"role": "system", "content": system_prompt}]
@@ -27,19 +27,21 @@ class LLMClient:
             "stream": False,
             # 思考モードは切る: gemma4 では思考が生成枠を使い切り、
             # 本文が空になることがあるため（12b 実機で確認済み）
-            "think": False,
+            # 思考モードは呼び出し側で指定できる（計画など「考える」
+            # 仕事だけ on）。未指定なら従来どおり False。
+            "think": False if think is None else think,
             "options": {
                 # 温度は呼び出し側で指定できる（圧縮・検証など決定的に
                 # したい仕事は低温）。未指定なら従来どおり 0.7。
                 "temperature": 0.7 if temperature is None else temperature,
-                "num_predict": 1024,
+                "num_predict": 1024 if num_predict is None else num_predict,
             }
         }
 
-    def call_local(self, model: str, system_prompt: str, user_prompt: str, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None) -> str:
+    def call_local(self, model: str, system_prompt: str, user_prompt: str, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None, think: Optional[bool] = None, num_predict: Optional[int] = None) -> str:
         """Calls a local model via Ollama."""
         url = f"{self.ollama_config['base_url']}/api/chat"
-        payload = self._get_ollama_payload(model, system_prompt, user_prompt, messages, temperature)
+        payload = self._get_ollama_payload(model, system_prompt, user_prompt, messages, temperature, think, num_predict)
         
         try:
             response = requests.post(
@@ -60,7 +62,7 @@ class LLMClient:
         """
         return f"[Cloud Mode Simulation] Model {model} would be called here. User prompt: {user_prompt}"
 
-    def generate(self, agent_type: str, user_prompt: str, task_type: Optional[str] = None, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None) -> str:
+    def generate(self, agent_type: str, user_prompt: str, task_type: Optional[str] = None, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None, think: Optional[bool] = None, num_predict: Optional[int] = None) -> str:
         """
         High-level method to generate a response based on agent type and task.
         - agent_type: 'main' (Naako) or 'sub' (Sabuko)
@@ -82,7 +84,7 @@ class LLMClient:
             raise ValueError(f"Unknown agent_type: {agent_type}")
 
         if self.mode == "local":
-            return self.call_local(model, system_prompt, user_prompt, messages, temperature)
+            return self.call_local(model, system_prompt, user_prompt, messages, temperature, think, num_predict)
         else:
             return self.call_cloud(model, system_prompt, user_prompt, messages)
 
