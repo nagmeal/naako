@@ -56,6 +56,18 @@ class NaakoAgent:
 利用可能なスキル（役立つタスクには行末に (スキル: スキル名) を付けること）:
 {self.skills.catalog_text()}
 """
+        if not reset and self.points:
+            # 再計画では「やったこと」を計画役にも渡す。台帳と要点は
+            # 状態として引き継がれていても、プロンプトに無ければ
+            # 計画役はゼロから考え直し、済んだことを繰り返す。
+            done = "\n".join(f"- {p}" for p in self.points)
+            prompt += f"""
+これは再計画です。以下のことはすでに終わっています。済んだことは
+繰り返さず、目標達成に足りない分だけを計画してください。
+
+すでにやったこと（要点）:
+{done}
+"""
         plan = self.llm.generate("main", prompt, think=True,
                                  num_predict=2048)
         self.ws.write("plan.txt", plan)
