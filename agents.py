@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import settings
 from llm_client import LLMClient
@@ -8,6 +9,8 @@ from typing import List, Optional
 POINT_MAX_CHARS = 100  # 要点1つの最大文字数
 POINTS_MAX = 10        # 保持する要点の最大件数
 LOW_TEMP = 0.1         # 圧縮・検証・照合など「決める」仕事の温度
+FAILURES_MAX = 20      # 保持する失敗の最大件数（要点より少し長く残す）
+FAILURES_PROMPT = 3    # 計画プロンプトに渡す直近の失敗の件数
 
 
 # なあこ（単一エージェント版）
@@ -56,6 +59,15 @@ class NaakoAgent:
 利用可能なスキル（役立つタスクには行末に (スキル: スキル名) を付けること）:
 {self.skills.catalog_text()}
 """
+        failures = self._load_failures()
+        if failures:
+            past = "\n".join(
+                f"- {self._failure_line(f)}"
+                for f in failures[-FAILURES_PROMPT:])
+            prompt += f"""
+過去の失敗（同じ轍を踏まないこと）:
+{past}
+"""
         if not reset and self.points:
             # 再計画では「やったこと」を計画役にも渡す。台帳と要点は
             # 状態として引き継がれていても、プロンプトに無ければ
@@ -98,6 +110,45 @@ class NaakoAgent:
         else:
             lines.append("これまでの要点: （まだありません）")
         return "\n".join(lines)
+
+    def _load_failures(self) -> list:
+        """永続ファイル failures.json から失敗リストを読む（壊れていたら空）。"""
+        try:
+            data = json.loads(self.ws.read("failures.json") or "[]")
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _failure_line(f: dict) -> str:
+        """失敗1件を計画プロンプト用の1行に整形する（決定的）。"""
+        parts = []
+        if f.get("failed"):
+            parts.append("失敗タスク: " + "、".join(f["failed"]))
+        if f.get("missing"):
+            parts.append(f"未達: {f['missing']}")
+        return f"{f.get('request', '')} — " + "／".join(parts)
+
+    def record_failure(self, request: str, results: list,
+                       missing: str = "") -> None:
+        """run の終わりに、失敗を最大1件だけ failures.json へ残す。
+
+        台帳の error と最終チェックの「不足」から決定的に作る（LLMは
+        使わない）。エラーも未達もない run では何も残さない。ファイルは
+        回転アーカイブの対象外で、上限を超えたら古いものから捨てる。
+        """
+        failed = [e["name"] for e in results if e.get("status") == "error"]
+        if not failed and not missing:
+            return
+        failures = self._load_failures()
+        failures.append({
+            "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "request": request[:40],
+            "failed": failed,
+            "missing": missing,
+        })
+        self.ws.write("failures.json", json.dumps(
+            failures[-FAILURES_MAX:], ensure_ascii=False, indent=1))
 
     def verify_output(self, task_description: str, entry: dict) -> tuple:
         """文章タスクの出力から、裏付けのない主張の行を取り除く。

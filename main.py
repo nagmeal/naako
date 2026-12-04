@@ -76,6 +76,9 @@ class SimpleEngine:
             tasks = self.parse_plan(plan_text)
         if not tasks:
             print("⚠️ 計画を読み取れませんでした。")
+            # 計画が読めないのも失敗の一種として残す
+            self.naako.record_failure(
+                user_request, [], missing="計画の形式が崩れて読み取れなかった")
             return None
         if len(tasks) > MAX_STEPS:
             print(f"⚠️ タスクが {len(tasks)} 件あるため、先頭 {MAX_STEPS} 件だけ実行します。")
@@ -97,6 +100,11 @@ class SimpleEngine:
                 room = MAX_STEPS - len(results)
                 if retry_tasks:
                     self._run_tasks(retry_tasks[:room], results)
+
+        # 失敗を残す: エラーか未達があった run は failures.json に
+        # 1件だけ記録する（次の計画で同じ轍を踏まないため）
+        self.naako.record_failure(user_request, results,
+                                  "" if achieved else missing)
 
         print("\n[報告] なあこがまとめています...")
         summary = self.naako.summarize(user_request, results)
