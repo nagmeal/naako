@@ -27,19 +27,47 @@ class SimpleEngine:
         計画テキストをタスクのリストに変換する。
         形式: 1. [タスク名] 内容 (タイプ: nlp/code) [(スキル: name)]
         小さいモデルは [タスク名] を落とすことがあるので、括弧なしも許容する。
+        書式のゆらぎにも読む側で耐える（2026-12-05 緩和。出す側は変えない）:
+        - (タイプ: X) の X がスキル名ならスキルとして扱い、タイプは nlp
+        - (スキル: name) は行内のどこにあっても拾う（1つの括弧に
+          まとまっていても可）
+        - タイプ欄が無くても番号付きの行は拾い、タイプは nlp とする
         """
         tasks = []
         for line in plan_text.strip().split("\n"):
-            match = re.search(
-                r"\d+\.\s+(?:\[(.*?)\]\s+)?(.*?)\s+\(タイプ:\s*(nlp|code)\)"
-                r"(?:\s+\(スキル:\s*([a-z0-9-]+)\))?", line)
-            if match:
-                tasks.append({
-                    "name": match.group(1) or f"タスク{len(tasks) + 1}",
-                    "description": match.group(2),
-                    "type": match.group(3),
-                    "skill": match.group(4),
-                })
+            head = re.match(r"\d+\.\s+(?:\[(.*?)\]\s+)?(.*)$", line.strip())
+            if not head:
+                continue
+            rest = head.group(2).strip()
+
+            # スキルは行内のどこからでも拾う
+            skill = None
+            m = re.search(r"スキル:\s*([a-z0-9-]+)", rest)
+            if m:
+                skill = m.group(1)
+
+            # タイプ。値がスキル名ならスキルとして扱う
+            task_type = "nlp"
+            m = re.search(r"タイプ:\s*([A-Za-z0-9-]+)", rest)
+            if m:
+                value = m.group(1)
+                if value in ("nlp", "code"):
+                    task_type = value
+                elif self.skills.get(value) is not None and skill is None:
+                    skill = value
+
+            # 説明文から、タイプ/スキルを含む括弧書きを取り除く
+            description = re.sub(
+                r"\([^()]*?(?:タイプ:|スキル:)[^()]*?\)", "", rest).strip()
+            description = re.sub(r"\s{2,}", " ", description)
+            if not description:
+                continue
+            tasks.append({
+                "name": head.group(1) or f"タスク{len(tasks) + 1}",
+                "description": description,
+                "type": task_type,
+                "skill": skill,
+            })
         return tasks
 
     def _run_tasks(self, tasks, results) -> None:
