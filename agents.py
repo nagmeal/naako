@@ -1,4 +1,6 @@
 import json
+import re
+import unicodedata
 from datetime import datetime
 
 import settings
@@ -96,6 +98,34 @@ class NaakoAgent:
     def _save_ledger(self) -> None:
         self.ws.write("results.json",
                       json.dumps(self.ledger, ensure_ascii=False, indent=1))
+
+    @staticmethod
+    def _normalize_point(text: str) -> str:
+        """要点の照合用に正規化する（全角半角・句読点・空白の差を消す）。"""
+        text = unicodedata.normalize("NFKC", text).lower()
+        return re.sub(r"[\W_]+", "", text)
+
+    def _add_point(self, point: str) -> bool:
+        """要点を追加する。既存と実質同じ内容なら追加しない（重複除去）。
+
+        判定は正規化した形での完全一致、または十分な長さでの包含関係。
+        あいまいな類似度判定は使わない：「価格は見つからなかった」と
+        「発売日は見つからなかった」のような別物の要点まで消してしまう
+        ため（2026-12-06 に bigram 類似度で実測して不採用）。
+        戻り値は追加したかどうか。
+        """
+        norm = self._normalize_point(point)
+        if not norm:
+            return False
+        for existing in self.points:
+            other = self._normalize_point(existing)
+            if norm == other:
+                return False
+            shorter, longer = sorted((norm, other), key=len)
+            if len(shorter) >= 10 and shorter in longer:
+                return False
+        self.points.append(point)
+        return True
 
     def _save_points(self) -> None:
         self.ws.write("points.json",
@@ -334,7 +364,7 @@ class NaakoAgent:
                 "note": "",
             }
             entry["point"] = entry["output"][:POINT_MAX_CHARS]
-            self.points.append(entry["point"])
+            self._add_point(entry["point"])
             self._save_points()
             self.ledger.append(entry)
             self._save_ledger()
@@ -396,7 +426,7 @@ class NaakoAgent:
                               "下書きから除いた")[:POINT_MAX_CHARS]
         else:
             entry["point"] = self.compress_point(entry)
-        self.points.append(entry["point"])
+        self._add_point(entry["point"])
         if len(self.points) > POINTS_MAX:
             self._prioritize_points()
         self._save_points()
