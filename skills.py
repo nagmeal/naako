@@ -46,7 +46,7 @@ class Skill:
         self.dir = directory
         self.name = meta.get("name", directory.name)
         self.description = meta.get("description", "")
-        # スクリプトへ渡す入力の種類: "task"（既定）= タスク本文 / "plan" = 計画テキスト
+        # スクリプトへ渡す入力の種類: "task"（既定）= タスク本文 / "plan" = 計画テキスト / "query" = LLMが作った検索クエリ
         self.input = meta.get("input", "task")
         # スクリプト実行の制限時間（秒）。長い作業をするスキルは SKILL.md で宣言する
         try:

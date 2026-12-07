@@ -1,7 +1,7 @@
 ---
 name: web-search
 description: 知らないことや最新の情報を調べたいとき、まず検索して情報源の当たりを付けたいときに使う。
-input: task
+input: query
 ---
 
 # web-search

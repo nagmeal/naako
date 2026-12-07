@@ -256,6 +256,42 @@ class NaakoAgent:
             return output, 0
         return "\n".join(kept).strip(), removed
 
+    def _make_search_query(self, task_description: str) -> str:
+        """検索スキル用に、タスク文から検索クエリを1行作る（案C）。
+
+        スクリプトへはタスク文ではなく、このクエリを渡す。タスク文の
+        曖昧さ（「軽いモデル」等）がそのまま検索のずれになるため、
+        実行の直前にクエリ専用の呼び出しで具体化する（2026-12-07）。
+        失敗したらタスク文そのものにフォールバックする。
+        """
+        prompt = f"""次のタスクで Web 検索をします。検索エンジンに渡すクエリを1行だけ書いてください。
+
+目標: {self.goal}
+タスク: {task_description}
+
+ルール:
+- クエリは「キーワードをスペースで並べた形」にすること（文章にしない）
+- 対象の分野が分かる語（LLM・AIモデル・パラメータ数など、タスクの文脈に合うもの）を必ず含めること
+- 目標やタスクに出てくる固有名詞はそのまま使うこと
+- クエリの1行だけを出力すること（説明・前置き・引用符は不要）
+
+例:
+タスク「軽いモデルの選び方に関する情報を検索する」
+→ クエリ「LLM 軽量モデル 選び方 パラメータ数 VRAM」
+"""
+        try:
+            text = self.llm.generate("main", prompt, temperature=LOW_TEMP,
+                                     num_predict=128)
+        except Exception:
+            return task_description
+        for line in (text or "").splitlines():
+            line = line.strip()
+            line = re.sub(r"^\d+[.、．]\s*", "", line)
+            line = line.strip("「」\"'").strip()
+            if line:
+                return line[:100]
+        return task_description
+
     def compress_point(self, entry: dict) -> str:
         """タスク結果を要点1つ（100字以内）に圧縮する専用呼び出し。
 
@@ -391,10 +427,13 @@ class NaakoAgent:
             skill = self.skills.get(skill_name)
             if skill and skill.script:
                 # スクリプトへの入力は SKILL.md の input 宣言で切り替える
-                # （task = タスク本文 / plan = 計画テキスト plan.txt）
+                # （task = タスク本文 / plan = 計画テキスト plan.txt /
+                #   query = クエリ専用呼び出しで作った検索クエリ）
                 input_text = task_description
                 if getattr(skill, "input", "task") == "plan":
                     input_text = self.ws.read("plan.txt") or task_description
+                elif getattr(skill, "input", "task") == "query":
+                    input_text = self._make_search_query(task_description)
                 script_result = self.skills.run_script(skill_name, input_text)
                 rc, out = script_result
                 skill_block += f"\n\n【スクリプト実行結果 (終了コード {rc})】\n{out}"
