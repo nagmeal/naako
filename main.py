@@ -121,7 +121,7 @@ class SimpleEngine:
         if not achieved:
             print(f"⚠️ 目標チェック: 未達の可能性があります（{missing}）")
             if len(results) < MAX_STEPS:
-                print("不足分だけ再計画します。")
+                print("失敗をふまえて再計画します。")
                 retry_text = self.naako.plan(
                     f"{user_request}（前回の不足: {missing}）", reset=False)
                 retry_tasks = self.parse_plan(retry_text)

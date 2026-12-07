@@ -70,16 +70,26 @@ class NaakoAgent:
 過去の失敗（同じ轍を踏まないこと）:
 {past}
 """
-        if not reset and self.points:
-            # 再計画では「やったこと」を計画役にも渡す。台帳と要点は
-            # 状態として引き継がれていても、プロンプトに無ければ
-            # 計画役はゼロから考え直し、済んだことを繰り返す。
-            done = "\n".join(f"- {p}" for p in self.points)
+        if not reset and (self.ledger or self.points):
+            # 再計画では「試したこととその結果」を計画役に渡す（B'）。
+            # 問いは「不足を埋めよ」ではなく「失敗をふまえて次どうするか」。
+            # 立て直し方そのものはハーネス側で指示せず、思考モードの
+            # 計画役に考えさせる（2026-12-07、孝浩の案）。
+            tried = []
+            for e in self.ledger:
+                line = f"- {e.get('name', 'タスク')}: {e.get('point', '')}"
+                if e.get("status") == "error":
+                    line += "（エラーで失敗）"
+                tried.append(line)
+            if not tried:
+                tried = [f"- {p}" for p in self.points]
+            done = "\n".join(tried)
             prompt += f"""
-これは再計画です。以下のことはすでに終わっています。済んだことは
-繰り返さず、目標達成に足りない分だけを計画してください。
+これは再計画です。前回の計画と実行では目標に届きませんでした。
+前回と同じやり方の繰り返しではなく、試したこととその結果をふまえて、
+次にどうするかを考え直してください。
 
-すでにやったこと（要点）:
+試したこととその結果:
 {done}
 """
         plan = self.llm.generate("main", prompt, think=True,
