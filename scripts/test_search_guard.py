@@ -124,5 +124,50 @@ e5 = agent5.execute("軽いモデルの選び方に関する情報を検索す�
                     skill_name="web-search", task_name="選び方検索")
 check("記録がなければ通常実行", agent5.skills.ran != [] and e5["status"] == "ok")
 
+# --- アンカー抽出 ---
+anchors = NaakoAgent._extract_anchors(
+    "Gemma 4とBonsai 2の違いを調べて、なあこに混ぜる軽いモデルの選び方をまとめて")
+check("アンカーに gemma が入る", "gemma" in anchors)
+check("アンカーに bonsai が入る", "bonsai" in anchors)
+check("汎用語モデルはアンカーに入らない", "モデル" not in anchors)
+check("数字だけの語は入らない", "4" not in anchors and "2" not in anchors)
+
+# --- アンカー判定：タイトルにアンカー無し → 記録（印がなくても） ---
+agent6 = make_agent()
+drift_out = ("検索クエリ: 軽いモデルの選び方に関する情報を検索する\n"
+             "1. 軽自動車の選び方｜プロが教える比較検討ポイント\n"
+             "2. 軽いキャリーケースのおすすめと選び方\n"
+             "3. 買ってよかった軽自動車15選\n")
+e6 = {"name": "選び方検索", "skill": "web-search", "status": "ok",
+      "output": drift_out, "point": "上位5件はすべて軽自動車の選び方に関するものであった",
+      "note": ""}
+agent6.record_failure(
+    "Gemma 4とBonsai 2の違いを調べて、軽いモデルの選び方をまとめて",
+    [e6], missing="選び方の調査が不足")
+misses6 = json.loads(agent6.ws.files.get("search_misses.json", "[]"))
+check("アンカー無しタイトルは印なしでも記録される", len(misses6) == 1)
+
+# --- アンカー判定：タイトルにアンカー有り → 記録されない ---
+agent7 = make_agent()
+hit_out = ("検索クエリ: Gemma 4とBonsai 2の違いを検索する\n"
+           "1. Gemma 4 vs Bonsai 2 徹底比較\n"
+           "2. Bonsai 2とは？Gemma 4と比較\n")
+e7 = {"name": "比較検索", "skill": "web-search", "status": "ok",
+      "output": hit_out, "point": "比較情報は含まれていなかった", "note": ""}
+agent7.record_failure(
+    "Gemma 4とBonsai 2の違いを調べて、軽いモデルの選び方をまとめて",
+    [e7], missing="不足あり")
+check("タイトルにアンカーがあれば記録されない",
+      "search_misses.json" not in agent7.ws.files)
+
+# --- アンカー無しの run は旧ルール（印）に倒れる ---
+agent8 = make_agent()
+e8 = {"name": "検索", "skill": "web-search", "status": "ok",
+      "output": out, "point": "関係ない結果ばかりで、情報は含まれていなかった",
+      "note": ""}
+agent8.record_failure("短い挨拶文を考えて", [e8], missing="不足あり")
+check("アンカー無し run は印で記録される",
+      "search_misses.json" in agent8.ws.files)
+
 print("PASS" if all(results) else "FAIL")
 sys.exit(0 if all(results) else 1)

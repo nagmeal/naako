@@ -16,6 +16,9 @@ FAILURES_PROMPT = 3    # 計画プロンプトに渡す直近の失敗の件数
 SEARCH_MISSES_MAX = 10  # 保持する「流れた検索」の最大件数
 # 要点にこの印がある検索だけを「流れた」とみなす（保守的判定）
 MISS_MARKERS = ("含まれていなかった", "含まれていない", "無関係", "関係のない結果", "関係ない結果")
+# アンカー語から除く汎用語（目標文に出ても固有名詞ではないもの）
+ANCHOR_STOPWORDS = {"モデル", "ツール", "エージェント", "システム", "データ",
+                    "ai", "llm"}
 
 
 # なあこ（単一エージェント版）
@@ -185,7 +188,7 @@ class NaakoAgent:
         if not failed and not missing:
             return
         if missing:
-            self._record_search_misses(results)
+            self._record_search_misses(results, request)
         failures = self._load_failures()
         failures.append({
             "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -238,24 +241,52 @@ class NaakoAgent:
                 titles.append(mt.group(1).strip()[:60])
         return query, titles
 
-    def _record_search_misses(self, results: list) -> None:
+    @staticmethod
+    def _extract_anchors(request: str) -> list:
+        """目標文からアンカー語（固有名詞らしいトークン）を抜く（決定的）。
+
+        英字で始まる英数字トークン2字以上と、カタカナ3字以上だけを
+        拾い、汎用語（ANCHOR_STOPWORDS）は除く。数字だけの語は
+        英字始まりの条件で自然に落ちる。
+        """
+        anchors = []
+        tokens = re.findall(r"[A-Za-z][A-Za-z0-9]+", request or "")
+        tokens += re.findall(r"[ァ-ヶー]{3,}", request or "")
+        for t in tokens:
+            key = t.lower()
+            if key in ANCHOR_STOPWORDS or key in anchors:
+                continue
+            anchors.append(key)
+        return anchors
+
+    def _record_search_misses(self, results: list, request: str = "") -> None:
         """流れた検索を search_misses.json へ残す（決定的・保守的）。
 
-        最終チェックが未達の run で、web-search タスクの要点に流れの印
-        （MISS_MARKERS）がある場合だけ記録する。クエリとタイトルは
-        スクリプトの生出力から抜く。ファイルは回転対象外で、上限を
-        超えたら古いものから捨てる。
+        最終チェックが未達の run だけが対象。判定は、目標文から抜いた
+        アンカー語が検索結果のタイトル（スクリプトの生出力）に1つも
+        無いこと。アンカーが抜けない run では要点の印（MISS_MARKERS）
+        に倒す。ファイルは回転対象外で、上限を超えたら古いものから
+        捨てる。
         """
+        anchors = self._extract_anchors(request)
         misses = self._load_search_misses()
         changed = False
         for e in results:
             if e.get("skill") != "web-search" or e.get("status") != "ok":
                 continue
-            point = e.get("point", "")
-            if not any(m in point for m in MISS_MARKERS):
-                continue
             query, titles = self._parse_search_output(e.get("output", ""))
             if not query:
+                continue
+            if anchors:
+                if not titles:
+                    continue
+                norm_titles = [self._normalize_point(t) for t in titles]
+                drifted = not any(
+                    self._normalize_point(a) in nt
+                    for a in anchors for nt in norm_titles)
+            else:
+                drifted = any(m in e.get("point", "") for m in MISS_MARKERS)
+            if not drifted:
                 continue
             if any(self._same_query(query, m.get("query", ""))
                    for m in misses):
