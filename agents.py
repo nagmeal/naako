@@ -13,6 +13,9 @@ POINTS_MAX = 10        # 保持する要点の最大件数
 LOW_TEMP = 0.1         # 圧縮・検証・照合など「決める」仕事の温度
 FAILURES_MAX = 20      # 保持する失敗の最大件数（要点より少し長く残す）
 FAILURES_PROMPT = 3    # 計画プロンプトに渡す直近の失敗の件数
+SEARCH_MISSES_MAX = 10  # 保持する「流れた検索」の最大件数
+# 要点にこの印がある検索だけを「流れた」とみなす（保守的判定）
+MISS_MARKERS = ("含まれていなかった", "含まれていない", "無関係", "関係のない結果", "関係ない結果")
 
 
 # なあこ（単一エージェント版）
@@ -181,6 +184,8 @@ class NaakoAgent:
         failed = [e["name"] for e in results if e.get("status") == "error"]
         if not failed and not missing:
             return
+        if missing:
+            self._record_search_misses(results)
         failures = self._load_failures()
         failures.append({
             "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -190,6 +195,80 @@ class NaakoAgent:
         })
         self.ws.write("failures.json", json.dumps(
             failures[-FAILURES_MAX:], ensure_ascii=False, indent=1))
+
+    def _load_search_misses(self) -> list:
+        """永続ファイル search_misses.json を読む（壊れていたら空）。"""
+        try:
+            data = json.loads(self.ws.read("search_misses.json") or "[]")
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _same_query(a: str, b: str) -> bool:
+        """2つのクエリが同じとみなせるか（要点の重複除去と同じ規則）。"""
+        na = NaakoAgent._normalize_point(a or "")
+        nb = NaakoAgent._normalize_point(b or "")
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        short, long = (na, nb) if len(na) <= len(nb) else (nb, na)
+        return len(short) >= 10 and short in long
+
+    def _search_miss_hit(self, query: str):
+        """クエリが記録済みの流れと一致したら、その miss を返す。"""
+        for m in self._load_search_misses():
+            if self._same_query(query, m.get("query", "")):
+                return m
+        return None
+
+    @staticmethod
+    def _parse_search_output(output: str) -> tuple:
+        """web-search の生出力からクエリと上位タイトルを抜く（決定的）。"""
+        query = ""
+        titles = []
+        for line in (output or "").splitlines():
+            mq = re.match(r"検索クエリ[:：]\s*(.+)", line.strip())
+            if mq and not query:
+                query = mq.group(1).strip()
+                continue
+            mt = re.match(r"^\d+\.\s+(.+)$", line.strip())
+            if mt and len(titles) < 3:
+                titles.append(mt.group(1).strip()[:60])
+        return query, titles
+
+    def _record_search_misses(self, results: list) -> None:
+        """流れた検索を search_misses.json へ残す（決定的・保守的）。
+
+        最終チェックが未達の run で、web-search タスクの要点に流れの印
+        （MISS_MARKERS）がある場合だけ記録する。クエリとタイトルは
+        スクリプトの生出力から抜く。ファイルは回転対象外で、上限を
+        超えたら古いものから捨てる。
+        """
+        misses = self._load_search_misses()
+        changed = False
+        for e in results:
+            if e.get("skill") != "web-search" or e.get("status") != "ok":
+                continue
+            point = e.get("point", "")
+            if not any(m in point for m in MISS_MARKERS):
+                continue
+            query, titles = self._parse_search_output(e.get("output", ""))
+            if not query:
+                continue
+            if any(self._same_query(query, m.get("query", ""))
+                   for m in misses):
+                continue
+            misses.append({
+                "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "query": query,
+                "titles": titles,
+            })
+            changed = True
+        if changed:
+            self.ws.write("search_misses.json", json.dumps(
+                misses[-SEARCH_MISSES_MAX:], ensure_ascii=False, indent=1))
 
     def verify_output(self, task_description: str, entry: dict) -> tuple:
         """文章タスクの出力から、裏付けのない主張の行を取り除く。
@@ -430,11 +509,20 @@ class NaakoAgent:
                 # （task = タスク本文 / plan = 計画テキスト plan.txt /
                 #   query = クエリ専用呼び出しで作った検索クエリ）
                 input_text = task_description
+                blocked_query = None
                 if getattr(skill, "input", "task") == "plan":
                     input_text = self.ws.read("plan.txt") or task_description
                 elif getattr(skill, "input", "task") == "query":
                     input_text = self._make_search_query(task_description)
-                script_result = self.skills.run_script(skill_name, input_text)
+                    blocked_query = self._search_miss_hit(input_text)
+                if blocked_query:
+                    # 決定的ガード：過去に流れたクエリは実行しない
+                    script_result = (1, "検索ガード: このクエリは過去に"
+                                        "流れ済みのため実行しませんでした"
+                                        f"（試し済み）: {input_text}")
+                else:
+                    script_result = self.skills.run_script(
+                        skill_name, input_text)
                 rc, out = script_result
                 skill_block += f"\n\n【スクリプト実行結果 (終了コード {rc})】\n{out}"
 
