@@ -12,7 +12,9 @@ POINT_MAX_CHARS = 100  # 要点1つの最大文字数
 POINTS_MAX = 10        # 保持する要点の最大件数
 LOW_TEMP = 0.1         # 圧縮・検証・照合など「決める」仕事の温度
 FAILURES_MAX = 20      # 保持する失敗の最大件数（要点より少し長く残す）
-FAILURES_PROMPT = 3    # 計画プロンプトに渡す直近の失敗の件数
+FAILURES_PROMPT = 3    # 計画プロンプトに渡す失敗の最大件数（検索で当たった分）
+LESSONS_MAX = 20       # 保持する教訓（引き継ぎ文）の最大件数
+LESSONS_PROMPT = 2     # 計画プロンプトに渡す教訓の最大件数（検索で当たった分）
 
 
 # なあこ（単一エージェント版）
@@ -69,6 +71,13 @@ class NaakoAgent:
             prompt += f"""
 過去の失敗（同じ轍を踏まないこと）:
 {past}
+"""
+        lessons = self._search_lessons(user_request)
+        if lessons:
+            past_lessons = "\n\n".join(l["text"] for l in lessons)
+            prompt += f"""
+過去の教訓（前回の引き継ぎ。次にやることを優先すること）:
+{past_lessons}
 """
         if not reset and (self.ledger or self.points):
             # 再計画では「試したこととその結果」を計画役に渡す（B'）。
@@ -168,18 +177,18 @@ class NaakoAgent:
             parts.append(f["missing"])
         return " ".join(parts)
 
-    def _search_failures(self, user_request: str) -> list:
-        """失敗を依頼文で検索し、当たったものだけを返す（失敗のRAG）。
+    @staticmethod
+    def _score_hits(entries: list, user_request: str, text_of,
+                    limit: int) -> list:
+        """依頼文でエントリを検索し、当たったものだけを返す（決定的）。
 
-        wiki-search と同じ決定的なスコア付け（キーワード一致＋文字
-        bigram）。「直近何件か」ではなく「今の依頼に当たるか」が
-        基準で、当たらなければ空を返し計画には何も渡らない。
-        短い文同士の bigram だけの偶然の一致はノイズになるため、
-        キーワード一致があるか、bigram の合計が一定以上ある場合
-        だけを当たったことにする。
+        wiki-search と同じスコア付け（キーワード一致＋文字 bigram）。
+        「直近何件か」ではなく「今の依頼に当たるか」が基準で、
+        当たらなければ空を返す。短い文同士の bigram だけの偶然の
+        一致はノイズになるため、キーワード一致があるか、bigram の
+        合計が一定以上ある場合だけを当たったことにする。
         """
-        failures = self._load_failures()
-        if not failures:
+        if not entries:
             return []
         toks = re.split(r"[\s、。，．・:：/／「」（）()]+", user_request or "")
         words = [t for t in toks if len(t) >= 2]
@@ -189,15 +198,102 @@ class NaakoAgent:
             for i in range(len(s) - 1):
                 grams.add(s[i:i + 2])
         scored = []
-        for idx, f in enumerate(failures):
-            text = self._failure_search_text(f)
+        for idx, e in enumerate(entries):
+            text = text_of(e)
             word_hits = sum(text.count(w) for w in words)
             gram_hits = sum(text.count(g) for g in grams)
             if word_hits == 0 and gram_hits < 5:
                 continue
-            scored.append((word_hits * 2 + gram_hits, idx, f))
+            scored.append((word_hits * 2 + gram_hits, idx, e))
         scored.sort(key=lambda x: (-x[0], -x[1]))
-        return [f for _, _, f in scored[:FAILURES_PROMPT]]
+        return [e for _, _, e in scored[:limit]]
+
+    def _search_failures(self, user_request: str) -> list:
+        """失敗を依頼文で検索し、当たったものだけを返す（失敗のRAG）。"""
+        return self._score_hits(self._load_failures(), user_request,
+                                self._failure_search_text, FAILURES_PROMPT)
+
+    # --- 教訓（引き継ぎ文）の保存と検索 ---
+
+    def _load_lessons(self) -> list:
+        """永続ファイル lessons.json から教訓リストを読む。"""
+        try:
+            data = json.loads(self.ws.read("lessons.json") or "[]")
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _lesson_search_text(l: dict) -> str:
+        """教訓1件の検索対象テキスト（元の依頼文＋引き継ぎ文）。"""
+        return f"{l.get('request', '')} {l.get('text', '')}"
+
+    def _search_lessons(self, user_request: str) -> list:
+        """教訓を依頼文で検索し、当たったものだけを返す。"""
+        return self._score_hits(self._load_lessons(), user_request,
+                                self._lesson_search_text, LESSONS_PROMPT)
+
+    def record_lesson(self, request: str, text: str) -> None:
+        """引き継ぎ文を教訓として lessons.json に残す（決定的）。
+
+        同じ依頼文（正規化して一致）の教訓があれば新しいもので
+        置き換え、上限を超えたら古いものから落とす。回転アーカイブ
+        の対象外（failures.json と同じ扱い）。
+        """
+        if not text:
+            return
+        lessons = self._load_lessons()
+        key = self._normalize_point(request)
+        lessons = [l for l in lessons
+                   if self._normalize_point(l.get("request", "")) != key]
+        lessons.append({
+            "date": datetime.now().isoformat(timespec="seconds"),
+            "request": request,
+            "text": text,
+        })
+        lessons = lessons[-LESSONS_MAX:]
+        self.ws.write("lessons.json",
+                      json.dumps(lessons, ensure_ascii=False, indent=1))
+
+    def make_handover(self, request: str, results: list,
+                      missing: str) -> str:
+        """引き継ぎ役: 台帳の事実から次の挑戦への申し送り文を書く。
+
+        材料は台帳の事実に限定し、出力の骨格（目的／分かったこと／
+        うまくいかなかったやり方／次にやること）はこちらで決める。
+        一般論の反省は書かせない。失敗したら空文字を返し、呼び出し
+        側は従来のリトライにフォールバックする。
+        """
+        tried = []
+        for e in results:
+            mark = "失敗" if e.get("status") == "error" else "完了"
+            tried.append(f"- {e.get('name', '')}（{mark}）")
+        points = "\n".join(f"- {p}" for p in self.points) or "（なし）"
+        prompt = f"""あなたは引き継ぎ役です。失敗した作業について、次の挑戦のための申し送り文を書いてください。
+
+目的（元の依頼）:
+{request}
+
+やったこと:
+{chr(10).join(tried) or '（なし）'}
+
+分かったこと（要点）:
+{points}
+
+達成できなかった理由:
+{missing or '（不明）'}
+
+申し送り文は次の4つの見出しで書いてください。材料に無いことは書かないでください。一般論や感想は書かないでください。
+目的:
+分かったこと:
+うまくいかなかったやり方:
+次にやること:"""
+        try:
+            text = self.llm.generate("main", prompt, temperature=LOW_TEMP,
+                                     num_predict=512)
+        except Exception:
+            return ""
+        return (text or "").strip()
 
     @staticmethod
     def _failure_line(f: dict) -> str:

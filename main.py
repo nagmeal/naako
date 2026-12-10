@@ -118,12 +118,21 @@ class SimpleEngine:
         # 最終チェック: 最初の目標を達成したか照合する。
         # 未達なら台帳の詳細を見返し、残りステップでもう1周だけ計画し直す。
         achieved, missing = self.naako.check_goal(results)
+        handover = ""
         if not achieved:
             print(f"⚠️ 目標チェック: 未達の可能性があります（{missing}）")
             if len(results) < MAX_STEPS:
-                print("失敗をふまえて再計画します。")
-                retry_text = self.naako.plan(
-                    f"{user_request}（前回の不足: {missing}）", reset=False)
+                # 引き継ぎ役が申し送り文を書き、それを新しい依頼文として
+                # 計画からやり直す。書けなければ従来の不足分リトライ。
+                handover = self.naako.make_handover(
+                    user_request, results, missing)
+                if handover:
+                    print("引き継ぎ文をもとに再計画します。")
+                    retry_request = handover
+                else:
+                    print("失敗をふまえて再計画します。")
+                    retry_request = f"{user_request}（前回の不足: {missing}）"
+                retry_text = self.naako.plan(retry_request, reset=False)
                 retry_tasks = self.parse_plan(retry_text)
                 room = MAX_STEPS - len(results)
                 if retry_tasks:
@@ -133,6 +142,9 @@ class SimpleEngine:
         # 1件だけ記録する（次の計画で同じ轍を踏まないため）
         self.naako.record_failure(user_request, results,
                                   "" if achieved else missing)
+        # 引き継ぎ文は教訓として残す（別日の同じ依頼で検索に当てる）
+        if handover:
+            self.naako.record_lesson(user_request, handover)
 
         print("\n[報告] なあこがまとめています...")
         summary = self.naako.summarize(user_request, results)
