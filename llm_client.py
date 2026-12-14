@@ -62,7 +62,7 @@ class LLMClient:
         """
         return f"[Cloud Mode Simulation] Model {model} would be called here. User prompt: {user_prompt}"
 
-    def generate(self, agent_type: str, user_prompt: str, task_type: Optional[str] = None, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None, think: Optional[bool] = None, num_predict: Optional[int] = None) -> str:
+    def generate(self, agent_type: str, user_prompt: str, task_type: Optional[str] = None, messages: Optional[List[Dict[str, str]]] = None, temperature: Optional[float] = None, think: Optional[bool] = None, num_predict: Optional[int] = None, model_override: Optional[str] = None) -> str:
         """
         High-level method to generate a response based on agent type and task.
         - agent_type: 'main' (Naako) or 'sub' (Sabuko)
@@ -83,6 +83,9 @@ class LLMClient:
         else:
             raise ValueError(f"Unknown agent_type: {agent_type}")
 
+        if model_override:
+            # 文殊の知恵など、役はそのままでモデルだけ差し替える場合。
+            model = model_override
         if self.mode == "local":
             return self.call_local(model, system_prompt, user_prompt, messages, temperature, think, num_predict)
         else:

@@ -15,6 +15,11 @@ FAILURES_MAX = 20      # 保持する失敗の最大件数（要点より少し�
 FAILURES_PROMPT = 3    # 計画プロンプトに渡す失敗の最大件数（検索で当たった分）
 LESSONS_MAX = 20       # 保持する教訓（引き継ぎ文）の最大件数
 LESSONS_PROMPT = 2     # 計画プロンプトに渡す教訓の最大件数（検索で当たった分）
+# 文殊の知恵: 計画役を3モデルに分担させ、統合役（main）が1つにまとめる。
+# 採点はしない（2026-12-14、孝浩の決定：採点は基準を考えるための手段で、
+# 統合がうまくいけば目的は果たせる）。順番に呼ぶ（VRAM 8GB）。
+# モデルが無い環境（会社のマシン等）では案が揃わず、単独計画に落ちる。
+MONJU_PLANNERS = ["gemma4:e4b", "gemma4:e2b", "ministral-3:3b"]
 
 
 # なあこ（単一エージェント版）
@@ -101,8 +106,7 @@ class NaakoAgent:
 試したこととその結果:
 {done}
 """
-        plan = self.llm.generate("main", prompt, think=True,
-                                 num_predict=2048)
+        plan = self._monju_plan(prompt)
         self.ws.write("plan.txt", plan)
         if reset:
             # 実行の開始で台帳と要点をリセットする（段階の区切り）。
@@ -113,6 +117,50 @@ class NaakoAgent:
             self.points = []
             self._save_points()
         return plan
+
+    def _monju_plan(self, prompt: str) -> str:
+        """文殊の知恵で計画を立てる。
+
+        3モデルに同じ計画プロンプトを順番に投げ、統合役（main）が
+        良いところを取り入れて1つの計画にまとめる。案が2つ未満しか
+        揃わなければ単独計画に落ちる（モデルが無い環境でも壊れない）。
+        """
+        plans = []
+        for model in MONJU_PLANNERS:
+            try:
+                text = self.llm.generate(
+                    "main", prompt, think=True, num_predict=2048,
+                    model_override=model)
+            except Exception:
+                continue
+            text = (text or "").strip()
+            # call_local は失敗時に "Error calling Ollama: ..." を返す。
+            if text and not text.startswith("Error calling Ollama"):
+                plans.append(text)
+        if len(plans) < 2:
+            return self.llm.generate("main", prompt, think=True,
+                                     num_predict=2048)
+        plans_text = "\n\n".join(
+            f"--- 案{i} ---\n{p}" for i, p in enumerate(plans, 1))
+        integrate_prompt = f"""次の計画の依頼について、{len(plans)}つの計画案があります。
+それぞれの良いところを取り入れ、重複や無駄を除いて、最も良い計画を1つ作ってください。
+粒度のルールと出力形式は元の依頼に従うこと。
+
+元の依頼:
+{prompt}
+
+計画案:
+{plans_text}
+"""
+        try:
+            integrated = self.llm.generate(
+                "main", integrate_prompt, think=True, num_predict=2048)
+        except Exception:
+            integrated = ""
+        integrated = (integrated or "").strip()
+        if integrated and not integrated.startswith("Error calling Ollama"):
+            return integrated
+        return plans[0]
 
     def _save_ledger(self) -> None:
         self.ws.write("results.json",
