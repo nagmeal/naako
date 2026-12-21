@@ -98,7 +98,7 @@ class SkillLoader:
             if not skill.description:
                 self.warnings.append(f"{d.name}: description が空です")
                 continue
-            if skill.input not in ("task", "plan"):
+            if skill.input not in ("task", "plan", "query"):
                 self.warnings.append(
                     f"{d.name}: input '{skill.input}' が不正なので task として扱います")
                 skill.input = "task"

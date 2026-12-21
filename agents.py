@@ -439,41 +439,102 @@ class NaakoAgent:
             return output, 0
         return "\n".join(kept).strip(), removed
 
-    def _make_search_query(self, task_description: str) -> str:
-        """検索スキル用に、タスク文から検索クエリを1行作る（案C）。
+    def _make_search_queries(self, task_description: str) -> list:
+        """検索スキル用に、タスク文から検索クエリを3つ作る（案C改）。
 
-        スクリプトへはタスク文ではなく、このクエリを渡す。タスク文の
-        曖昧さ（「軽いモデル」等）がそのまま検索のずれになるため、
-        実行の直前にクエリ専用の呼び出しで具体化する（2026-12-07）。
-        失敗したらタスク文そのものにフォールバックする。
+        1つだけだとタスク文の曖昧さ（「軽いモデル」等）を写したまま
+        検索が流れることが多かった（2026-12-21実測で3回中2回）。
+        文殊と同じく数で補う：角度の違うクエリを3つ出させ、全部検索して
+        結果を統合する。失敗したらタスク文1つにフォールバックする。
         """
-        prompt = f"""次のタスクで Web 検索をします。検索エンジンに渡すクエリを1行だけ書いてください。
+        prompt = f"""次のタスクで Web 検索をします。検索エンジンに渡すクエリを3つ書いてください。
 
 目標: {self.goal}
 タスク: {task_description}
 
 ルール:
+- 3つのクエリは角度を変えること（対象そのもの／選び方・基準／具体的な数値や仕様、など）
 - クエリは「キーワードをスペースで並べた形」にすること（文章にしない）
 - 対象の分野が分かる語（LLM・AIモデル・パラメータ数など、タスクの文脈に合うもの）を必ず含めること
 - 目標やタスクに出てくる固有名詞はそのまま使うこと
-- クエリの1行だけを出力すること（説明・前置き・引用符は不要）
+- クエリを1行に1つ、3行だけ出力すること（説明・前置き・引用符は不要）
 
 例:
 タスク「軽いモデルの選び方に関する情報を検索する」
-→ クエリ「LLM 軽量モデル 選び方 パラメータ数 VRAM」
+→
+LLM 軽量モデル 選び方 パラメータ数 VRAM
+ローカルLLM 小さいモデル 比較 性能
+AIモデル 量子化 サイズ 精度 トレードオフ
 """
         try:
             text = self.llm.generate("main", prompt, temperature=LOW_TEMP,
-                                     num_predict=128)
+                                     num_predict=256)
         except Exception:
-            return task_description
+            return [task_description]
+        queries = []
+        seen = set()
         for line in (text or "").splitlines():
             line = line.strip()
             line = re.sub(r"^\d+[.、．]\s*", "", line)
             line = line.strip("「」\"'").strip()
-            if line:
-                return line[:100]
-        return task_description
+            if not line:
+                continue
+            key = self._normalize_point(line)
+            if key in seen:
+                continue
+            seen.add(key)
+            queries.append(line[:100])
+            if len(queries) >= 3:
+                break
+        return queries or [task_description]
+
+    def _merge_search_outputs(self, outputs: list) -> str:
+        """複数クエリの検索結果を、URL重複を除いて1つに統合する。
+
+        各出力は web-search スクリプトの形式（検索クエリ行＋番号付き
+        タイトル/URL/要約）を前提に、URLをキーに重複を落とす。
+        形式が違う出力はそのまま後ろに付ける。
+        """
+        seen_urls = set()
+        blocks = []
+        for out in outputs:
+            lines = (out or "").strip().splitlines()
+            if not lines:
+                continue
+            head = [ln for ln in lines if ln.startswith("検索クエリ:")]
+            items = []
+            i = 0
+            while i < len(lines):
+                m = re.match(r"^\d+\.\s+(.*)$", lines[i])
+                if m:
+                    item = [lines[i]]
+                    url = ""
+                    j = i + 1
+                    while j < len(lines) and lines[j].startswith("   "):
+                        item.append(lines[j])
+                        if lines[j].strip().startswith("http"):
+                            url = lines[j].strip()
+                        j += 1
+                    if url and url in seen_urls:
+                        pass  # 重複は落とす
+                    else:
+                        if url:
+                            seen_urls.add(url)
+                        items.append(item)
+                    i = j
+                else:
+                    i += 1
+            if items:
+                block = head[:1]
+                for n, item in enumerate(items, 1):
+                    block.append(re.sub(r"^\d+\.", f"{n}.", item[0]))
+                    block.extend(item[1:])
+                blocks.append("\n".join(block))
+            elif not head:
+                blocks.append("\n".join(lines))
+            else:
+                blocks.append("\n".join(head + ["（新しい結果なし）"]))
+        return "\n\n".join(blocks)
 
     def compress_point(self, entry: dict) -> str:
         """タスク結果を要点1つ（100字以内）に圧縮する専用呼び出し。
@@ -615,9 +676,19 @@ class NaakoAgent:
                 input_text = task_description
                 if getattr(skill, "input", "task") == "plan":
                     input_text = self.ws.read("plan.txt") or task_description
+                    script_result = self.skills.run_script(skill_name, input_text)
                 elif getattr(skill, "input", "task") == "query":
-                    input_text = self._make_search_query(task_description)
-                script_result = self.skills.run_script(skill_name, input_text)
+                    # クエリを3つ出させて全部検索し、結果を統合する
+                    outputs = []
+                    rcs = []
+                    for q in self._make_search_queries(task_description):
+                        rc_q, out_q = self.skills.run_script(skill_name, q)
+                        rcs.append(rc_q)
+                        outputs.append(out_q)
+                    script_result = (0 if any(rc == 0 for rc in rcs) else 1,
+                                     self._merge_search_outputs(outputs))
+                else:
+                    script_result = self.skills.run_script(skill_name, input_text)
                 rc, out = script_result
                 skill_block += f"\n\n【スクリプト実行結果 (終了コード {rc})】\n{out}"
 
